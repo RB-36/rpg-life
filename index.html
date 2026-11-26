@@ -1305,7 +1305,7 @@
         <label class="eyebrow" style="display:block;margin-bottom:5px">Gemini API Anahtarı</label>
         <input type="password" id="setApiKey" placeholder="AQ.... veya AIza...">
         <div class="text-muted" style="font-size:11px;margin-top:4px;line-height:1.45">
-          Hem <strong>AQ.</strong> (Vertex AI Express) hem <strong>AIza...</strong> (AI Studio) anahtarları desteklenir. Anahtar yalnızca bu cihazın yerel hafızasında saklanır.
+          Google Cloud Auth Key (<strong>AQ.</strong>) ve AI Studio (<strong>AIza...</strong>) anahtarları desteklenir (<code>x-goog-api-key</code>). Anahtar yalnızca bu cihazın yerel hafızasında saklanır.
         </div>
         <div class="row-flex" style="margin-top:8px">
           <button class="btn-subtle" id="testApiBtn" style="flex:1;font-size:12px" onclick="testGeminiApiKey()">Anahtarı Test Et</button>
@@ -2392,35 +2392,50 @@
        TAB 3B: SU & FOTOĞRAFLI BESLENME + DUAL-ENDPOINT GEMINI API
        ========================================================================= */
     function buildGeminiEndpoints(apiKey) {
-      const cleanKey = (apiKey || '').trim();
-      const encoded = encodeURIComponent(cleanKey);
-      if (cleanKey.startsWith('AQ.')) {
-        return [
-          `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${encoded}`,
-          `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash:generateContent?key=${encoded}`
-        ];
-      }
-      return [
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encoded}`
+      const cleanKey = (apiKey || '').trim().replace(/\s+/g, '');
+      const list = [
+        {
+          label: 'Gemini API (generativelanguage)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
+        }
       ];
+      if (cleanKey.startsWith('AQ.')) {
+        list.push({
+          label: 'Vertex AI Express (aiplatform)',
+          url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent'
+        });
+      }
+      return list;
     }
 
     async function callGeminiDualEndpoint(apiKey, payload) {
-      const endpoints = buildGeminiEndpoints(apiKey);
+      const cleanKey = (apiKey || '').trim().replace(/\s+/g, '');
+      const endpoints = buildGeminiEndpoints(cleanKey);
       let lastRes = null;
       let lastBody = '';
+      let usedLabel = endpoints[0].label;
+
       for (let i = 0; i < endpoints.length; i++) {
-        const res = await fetch(endpoints[i], {
+        usedLabel = endpoints[i].label;
+        const res = await fetch(endpoints[i].url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cleanKey
+          },
           body: JSON.stringify(payload)
         });
-        if (res.ok) return await res.json();
+        if (res.ok) {
+          const json = await res.json();
+          json._endpointLabel = usedLabel;
+          return json;
+        }
         lastRes = res;
         try { lastBody = await res.text(); } catch (e) { lastBody = ''; }
-        // If AQ. returns 404 on gemini-2.5-flash, retry with gemini-2.0-flash
-        if (!(res.status === 404 && i < endpoints.length - 1)) break;
+        // Only fallback to aiplatform if AQ. fails with 403 or 404 on generativelanguage
+        if (!((res.status === 403 || res.status === 404) && i < endpoints.length - 1)) break;
       }
+
       let detail = '';
       try {
         const parsed = JSON.parse(lastBody);
@@ -2428,7 +2443,7 @@
       } catch (e) {
         detail = lastBody.slice(0, 140);
       }
-      throw new Error(`HTTP ${lastRes ? lastRes.status : 'Ağ'}${detail ? ': ' + detail : ''}`);
+      throw new Error(`[${usedLabel}] HTTP ${lastRes ? lastRes.status : 'Ağ'}${detail ? ': ' + detail : ''}`);
     }
 
     function handleMealPhotoSelect(event) {
@@ -2492,7 +2507,7 @@
       const errMsg = document.getElementById('aiErrorMsg');
       errBox.style.display = 'none';
 
-      const apiKey = (state.settings.apiKey || '').trim();
+      const apiKey = (state.settings.apiKey || '').trim().replace(/\s+/g, '');
       if (!apiKey) {
         errMsg.textContent = 'API anahtarı kayıtlı değil. Sağ üstteki Ayarlar menüsünden AQ. veya AIza... anahtarını ekle.';
         errBox.style.display = 'block';
@@ -3171,35 +3186,40 @@
     }
 
     async function testGeminiApiKey() {
-      const key = document.getElementById('setApiKey').value.trim();
+      const cleanKey = document.getElementById('setApiKey').value.trim().replace(/\s+/g, '');
       const box = document.getElementById('apiTestResult');
       const btn = document.getElementById('testApiBtn');
-      if (!key) {
+      if (!cleanKey) {
         box.style.display = 'block';
         box.style.background = 'var(--terra-soft)';
         box.style.color = 'var(--terra)';
         box.textContent = 'Önce API anahtarını yapıştır.';
         return;
       }
+
+      // Save trimmed key immediately before testing
+      document.getElementById('setApiKey').value = cleanKey;
+      state.settings.apiKey = cleanKey;
+      saveState();
+
       btn.disabled = true;
       btn.textContent = 'Test ediliyor...';
       box.style.display = 'none';
-      const endpointType = key.startsWith('AQ.') ? 'Vertex AI Express (aiplatform)' : 'Gemini Developer API (generativelanguage)';
 
       try {
-        await callGeminiDualEndpoint(key, {
-          contents: [{ role: 'user', parts: [{ text: 'OK' }] }],
-          generationConfig: { maxOutputTokens: 4 }
+        const res = await callGeminiDualEndpoint(cleanKey, {
+          contents: [{ role: 'user', parts: [{ text: "Merhaba, sadece 'OK' yaz." }] }],
+          generationConfig: { maxOutputTokens: 8 }
         });
         box.style.display = 'block';
         box.style.background = 'var(--sage-soft)';
         box.style.color = 'var(--sage)';
-        box.textContent = `Bağlantı başarılı (${endpointType}). Ayarları Kaydet'e basabilirsin.`;
+        box.textContent = `Bağlantı Başarılı! Gemini API aktif. (${res._endpointLabel})`;
       } catch (err) {
         box.style.display = 'block';
         box.style.background = 'var(--terra-soft)';
         box.style.color = 'var(--terra)';
-        box.textContent = `Hata (${endpointType}): ${err.message}`;
+        box.textContent = `Hata: ${err.message}`;
       } finally {
         btn.disabled = false;
         btn.textContent = 'Anahtarı Test Et';
@@ -3207,7 +3227,7 @@
     }
 
     function saveSettings() {
-      state.settings.apiKey = document.getElementById('setApiKey').value.trim();
+      state.settings.apiKey = document.getElementById('setApiKey').value.trim().replace(/\s+/g, '');
       state.settings.monthlyBudget = Math.max(1000, Number(document.getElementById('setBudget').value) || 30000);
       state.settings.waterTarget = Math.max(500, Number(document.getElementById('setWater').value) || 3500);
       state.settings.proteinTarget = Math.max(50, Number(document.getElementById('setProtein').value) || 155);
